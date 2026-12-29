@@ -1,38 +1,35 @@
-import express from "express";
-import redis,{createClient} from "redis";
-import dotenv from "dotenv"
-dotenv.config()
+import { createClient } from "redis";
+import { createSubmissionApp } from "./app.ts";
+import { InMemorySubmissionStore, RedisSubmissionStore, type SubmissionStore } from "./store.ts";
 
-const app=express();
-const client=createClient({
-    url:process.env.REDIS_URL
+async function createRuntimeStore(): Promise<SubmissionStore> {
+  const redisUrl = (process.env.REDIS_URL || "").trim();
+  if (!redisUrl) {
+    console.warn("REDIS_URL not set; starting backend with in-memory fallback store.");
+    return new InMemorySubmissionStore();
+  }
+
+  const client = createClient({ url: redisUrl });
+  client.on("error", (err) => console.error("Redis client error:", err));
+  await client.connect();
+  return new RedisSubmissionStore(client);
+}
+
+const port = Number(process.env.PORT || 3000);
+const store = await createRuntimeStore();
+const app = createSubmissionApp(store);
+
+const server = app.listen(port, () => {
+  console.log(`Online Code Runner backend listening on port ${port} (${store.mode} store)`);
 });
 
-client.on("error",(err)=> console.error("error connecting redis",err))
-await client.connect();
+async function shutdown(signal: string) {
+  console.log(`Received ${signal}; closing server...`);
+  server.close(async () => {
+    await store.close?.().catch(() => {});
+    process.exit(0);
+  });
+}
 
-
-app.use(express.json());
-
-app.post("/submission", async(req,res)=>{
-    const userId=req.body.userId;
-    const question=req.body.question;
-    const  code=req.body.code;
-    const language=req.body.language;
-
-    client.lPush("problems", JSON.stringify({userId,question,code,language}));
-
-    res.json({
-        message:"Processing",
-        
-    })
-
-})
-
-app.get("/submission/:submissionId", async(req,res)=>{
-
-})
-
-app.listen(3000,()=>{
-    console.log("Server is running on port 3000")
-})
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
