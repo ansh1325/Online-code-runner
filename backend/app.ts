@@ -7,6 +7,7 @@ import {
   type SubmissionStore,
   type SupportedLanguage,
 } from "./store.ts";
+import { createRateLimiterMiddleware } from "./middleware.ts";
 
 const MAX_CODE_BYTES = 64 * 1024;
 const LANGUAGE_SET = new Set<string>(SUPPORTED_LANGUAGES);
@@ -51,6 +52,7 @@ export function validateSubmissionBody(body: unknown):
 export function createSubmissionApp(store: SubmissionStore) {
   const app = express();
   app.use(express.json({ limit: "128kb" }));
+  app.use(createRateLimiterMiddleware());
 
   app.get("/health", async (_req, res) => {
     const healthy = await store.isHealthy();

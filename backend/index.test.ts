@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createSubmissionApp, validateSubmissionBody } from "./app.ts";
 import { InMemorySubmissionStore } from "./store.ts";
+import { createRateLimiterMiddleware } from "./middleware.ts";
 
 describe("Online-code-runner submission API", () => {
   test("rejects invalid payloads and unsupported languages cleanly", () => {
@@ -9,6 +10,45 @@ describe("Online-code-runner submission API", () => {
     expect(validateSubmissionBody({ userId: "u1", question: "two-sum", code: "   ", language: "python" }).ok).toBe(false);
     const badLang = validateSubmissionBody({ userId: "u1", question: "two-sum", code: "print(1)", language: "brainfuck" });
     expect(badLang.ok).toBe(false);
+  });
+
+  test("rate limiter middleware enforces HTTP 429 and propagates X-Request-Id & CORS headers", async () => {
+    const store = new InMemorySubmissionStore();
+    const app = createSubmissionApp(store);
+    // Recreate app with tighter rate limits for testing
+    const customApp = express();
+    customApp.use(express.json());
+    customApp.use(createRateLimiterMiddleware({ windowMs: 10_000, maxRequests: 2 }));
+    customApp.get("/test", (_req, res) => res.json({ ok: true }));
+
+    const server = customApp.listen(0);
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const res1 = await fetch(`${baseUrl}/test`, { headers: { "X-Request-Id": "req-custom-123" } });
+      expect(res1.status).toBe(200);
+      expect(res1.headers.get("X-Request-Id")).toBe("req-custom-123");
+      expect(res1.headers.get("Access-Control-Allow-Origin")).toBe("*");
+
+      const res2 = await fetch(`${baseUrl}/test`);
+      expect(res2.status).toBe(200);
+      expect(res2.headers.get("X-Request-Id")).toBeTruthy();
+
+      // 3rd request should trigger rate limit (maxRequests: 2)
+      const res3 = await fetch(`${baseUrl}/test`);
+      expect(res3.status).toBe(429);
+      const json3 = (await res3.json()) as { error: string };
+      expect(json3.error).toContain("Too many requests");
+      expect(res3.headers.get("Retry-After")).toBeTruthy();
+
+      const optionsRes = await fetch(`${baseUrl}/test`, { method: "OPTIONS" });
+      expect(optionsRes.status).toBe(204);
+      expect(optionsRes.headers.get("Access-Control-Allow-Methods")).toContain("POST");
+    } finally {
+      server.close();
+    }
   });
 
   test("POST /submission enqueues valid payload and GET /submission/:id returns status", async () => {
@@ -37,6 +77,9 @@ describe("Online-code-runner submission API", () => {
         }),
       });
       expect(postRes.status).toBe(202);
+      expect(postRes.headers.get("X-Request-Id")).toBeTruthy();
+      expect(postRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+
       const postJson = (await postRes.json()) as { submissionId: string; status: string; language: string };
       expect(postJson.submissionId).toBeTruthy();
       expect(postJson.status).toBe("queued");
@@ -57,3 +100,5 @@ describe("Online-code-runner submission API", () => {
     }
   });
 });
+
+import express from "express";
